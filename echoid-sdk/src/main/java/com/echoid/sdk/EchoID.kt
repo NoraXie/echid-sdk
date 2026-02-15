@@ -13,6 +13,7 @@ import java.io.IOException
 object EchoID {
     private var apiKey: String = ""
     private var baseUrl: String = ""
+    private var codeVerifier: String = ""
     private val client = OkHttpClient()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -26,14 +27,27 @@ object EchoID {
         this.baseUrl = if (url.endsWith("/")) url.dropLast(1) else url
     }
 
-    fun startVerification(phone: String, callback: Callback) {
+    /**
+     * 启动验证流程 v5.0
+     */
+    fun startVerification(appName: String, packageName: String? = null, callback: Callback) {
         if (apiKey.isEmpty()) {
             callback.onError("SDK not initialized")
             return
         }
 
-        val json = JSONObject().put("phone", phone).put("api_key", apiKey).toString()
-        val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())
+        // 生成 PKCE 凭证
+        codeVerifier = EchoUtils.generateCodeVerifier()
+        val codeChallenge = EchoUtils.generateCodeChallenge(codeVerifier)
+
+        val json = JSONObject()
+            .put("api_key", apiKey)
+            .put("app_name", appName)
+            .put("code_challenge", codeChallenge)
+        
+        packageName?.let { json.put("package_name", it) }
+
+        val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         val request = Request.Builder().url("$baseUrl/v1/init").post(body).build()
 
         client.newCall(request).enqueue(object : okhttp3.Callback {
@@ -50,6 +64,47 @@ object EchoID {
                         else callback.onError("Empty link from server")
                     } else {
                         callback.onError("Server error: ${response.code}")
+                    }
+                }
+            }
+        })
+    }
+
+    /**
+     * 提交 OTP 完成验证 v5.0
+     */
+    fun verifyOTP(token: String, otp: String, callback: Callback) {
+        if (codeVerifier.isEmpty()) {
+            callback.onError("Verification session not found or expired")
+            return
+        }
+
+        val json = JSONObject()
+            .put("token", token)
+            .put("otp", otp)
+            .put("code_verifier", codeVerifier)
+
+        val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder().url("$baseUrl/v1/verify").post(body).build()
+
+        client.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback.onError(e.message ?: "Network error") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val resp = response.body?.string()
+                mainHandler.post {
+                    if (response.isSuccessful && !resp.isNullOrEmpty()) {
+                        val status = JSONObject(resp).optString("status")
+                        if (status == "verified") {
+                            callback.onSuccess(resp) // 返回完整的响应，包含 wa_id
+                        } else {
+                            callback.onError("Verification failed: $status")
+                        }
+                    } else {
+                        val errorDetail = resp?.let { JSONObject(it).optString("detail") } ?: "Server error"
+                        callback.onError("$errorDetail (${response.code})")
                     }
                 }
             }
